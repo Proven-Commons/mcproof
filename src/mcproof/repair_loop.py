@@ -1909,6 +1909,17 @@ def run_repair_split(
     max_early_stop_false_pass_rate: Fraction = Fraction(1, 20),
     min_early_stop_oracle_passes: int = 1,
     prior_gap_summary: Mapping[str, Any] | None = None,
+    turn_budgets_by_id: Mapping[str, int] | None = None,
+    use_kkt_turn_budget: bool = False,
+    kkt_total_turns: int | None = None,
+    kkt_min_turns: int = 1,
+    kkt_sensitivities_by_id: Mapping[str, int | Fraction] | None = None,
+    kkt_tier_multipliers: Sequence[Fraction] = (
+        Fraction(1, 1),
+        Fraction(7, 8),
+        Fraction(3, 4),
+        Fraction(5, 8),
+    ),
 ) -> dict[str, Any]:
     """Run bounded label-free closed-loop repair across a dataset split with crash-safe checkpointing."""
     disabled_set = {str(f).strip().upper() for f in early_stop_disabled_families}
@@ -1923,6 +1934,41 @@ def run_repair_split(
                 disabled_set.add(str(fam_key).strip().upper())
     disabled_norm = frozenset(disabled_set)
 
+    kkt_allocation: dict[str, Any] | None = None
+    resolved_budgets: dict[str, int] = {}
+    if turn_budgets_by_id is not None and use_kkt_turn_budget:
+        raise ValueError("pass at most one of turn_budgets_by_id or use_kkt_turn_budget")
+    if use_kkt_turn_budget and items:
+        item_ids = [str(it["id"]) for it in items]
+        fam_map = {str(it["id"]): str(it["family"]).strip().upper() for it in items}
+        tot_budget = kkt_total_turns if kkt_total_turns is not None else max_turns * len(items)
+        kkt_allocation = allocate_kkt_repair_budgets(
+            item_ids,
+            family_by_id=fam_map,
+            sensitivities_by_id=kkt_sensitivities_by_id,
+            total_turns=tot_budget,
+            min_turns=kkt_min_turns,
+            max_turns=max_turns,
+            tier_multipliers=kkt_tier_multipliers,
+            prior_gap_summary=prior_gap_summary,
+            max_early_stop_false_pass_rate=max_early_stop_false_pass_rate,
+            min_early_stop_oracle_passes=min_early_stop_oracle_passes,
+        )
+        resolved_budgets = dict(kkt_allocation["turns_by_id"])
+    elif turn_budgets_by_id is not None:
+        for it in items:
+            iid = str(it["id"])
+            if iid not in turn_budgets_by_id:
+                raise ValueError(f"turn_budgets_by_id missing item {iid!r}")
+            b_val = turn_budgets_by_id[iid]
+            if type(b_val) is not int or b_val < 1:
+                raise ValueError(f"turn_budgets_by_id[{iid!r}] must be an int >= 1")
+            resolved_budgets[iid] = b_val
+
+    effective_max_turns = max(
+        [max_turns, *(resolved_budgets.values())] if resolved_budgets else [max_turns]
+    )
+
     completed_by_id: dict[str, dict[str, Any]] = {}
     if checkpoint_jsonl is not None and checkpoint_jsonl.is_file():
         for ln in checkpoint_jsonl.read_text(encoding="utf-8").splitlines():
@@ -1935,9 +1981,10 @@ def run_repair_split(
         iid = str(item["id"])
         fam_norm = str(item["family"]).strip().upper()
         item_allow_early_stop = fam_norm not in disabled_norm
+        item_max_turns = resolved_budgets.get(iid, max_turns)
         if iid in completed_by_id and _checkpoint_record_valid(
             completed_by_id[iid],
-            max_turns=max_turns,
+            max_turns=item_max_turns,
             allow_early_stop=item_allow_early_stop,
             forbid_subtier_early_stop=forbid_subtier_early_stop,
         ):
@@ -1946,7 +1993,7 @@ def run_repair_split(
         res = run_repair_item(
             item,
             generator_fn,
-            max_turns=max_turns,
+            max_turns=item_max_turns,
             retrieval_max_tokens=retrieval_max_tokens,
             inference_oracle_fn=inference_oracle_fn,
             eval_grader_fn=eval_grader_fn,
@@ -1965,8 +2012,12 @@ def run_repair_split(
 
     n_total = len(results)
     pass_curve: dict[str, dict[str, Any]] = {}
-    for k in range(1, max_turns + 1):
-        cnt = sum(1 for r in results if r.get(f"pass_at_{k}", False))
+    for k in range(1, effective_max_turns + 1):
+        cnt = sum(
+            1
+            for r in results
+            if r.get(f"pass_at_{k}", r.get("passed", False) and int(r.get("turns_used", 0)) <= k)
+        )
         pass_curve[f"k={k}"] = {
             "passed": cnt,
             "total": n_total,
@@ -1981,10 +2032,14 @@ def run_repair_split(
             continue
         by_family[fam] = {
             f"k={k}": {
-                "passed": sum(1 for r in fam_rows if r.get(f"pass_at_{k}", False)),
+                "passed": sum(
+                    1
+                    for r in fam_rows
+                    if r.get(f"pass_at_{k}", r.get("passed", False) and int(r.get("turns_used", 0)) <= k)
+                ),
                 "total": len(fam_rows),
             }
-            for k in range(1, max_turns + 1)
+            for k in range(1, effective_max_turns + 1)
         }
 
     oracle_grader_gap = summarize_oracle_grader_gap(results, oracle_version=oracle_version)
@@ -1993,12 +2048,12 @@ def run_repair_split(
         max_false_pass_rate=max_early_stop_false_pass_rate,
         min_oracle_passes=min_early_stop_oracle_passes,
     )
-    return {
+    receipt: dict[str, Any] = {
         "schema": "mcproof-repair-loop-receipt/v0.2",
         "label_free_inference_stopping": True,
         "early_stop_disabled_families": sorted(disabled_norm),
         "forbid_subtier_early_stop": forbid_subtier_early_stop,
-        "max_turns": max_turns,
+        "max_turns": effective_max_turns,
         "retrieval_max_tokens": retrieval_max_tokens,
         "include_plane1_retrieval": include_plane1_retrieval,
         "total_items": n_total,
@@ -2022,6 +2077,9 @@ def run_repair_split(
         },
         "items": results,
     }
+    if kkt_allocation is not None:
+        receipt["kkt_budget_allocation"] = kkt_allocation
+    return receipt
 
 
 def _item_oracle_pass_outcome(row: Mapping[str, Any]) -> tuple[bool, bool]:
@@ -2155,3 +2213,212 @@ def evaluate_early_stop_eligibility(
             "reason": "ELIGIBLE" if ok else "ORACLE_GAP_EXCEEDS_THRESHOLD",
         }
     return out
+
+
+# Exact-Q KKT Co-State Adaptive Repair-Turn Budgeting (Issue #12) ------------
+
+
+def _q_frac_str(q: Fraction) -> str:
+    return f"{q.numerator}/{q.denominator}"
+
+
+def _exact_nonneg_fraction(val: Any, label: str) -> Fraction:
+    if type(val) is int:
+        if val < 0:
+            raise ValueError(f"{label} must be >= 0")
+        return Fraction(val, 1)
+    if type(val) is Fraction:
+        if val < 0:
+            raise ValueError(f"{label} must be >= 0")
+        return val
+    raise ValueError(f"{label} must be exact int or Fraction (bool/float/str forbidden)")
+
+
+def allocate_kkt_repair_budgets(
+    item_ids: Sequence[str],
+    *,
+    total_turns: int,
+    min_turns: int = 1,
+    max_turns: int = 4,
+    family_by_id: Mapping[str, str] | None = None,
+    sensitivities_by_id: Mapping[str, int | Fraction] | None = None,
+    tier_multipliers: Sequence[Fraction] = (
+        Fraction(1, 1),
+        Fraction(7, 8),
+        Fraction(3, 4),
+        Fraction(5, 8),
+    ),
+    prior_gap_summary: Mapping[str, Any] | None = None,
+    max_early_stop_false_pass_rate: Fraction = Fraction(1, 20),
+    min_early_stop_oracle_passes: int = 1,
+) -> dict[str, Any]:
+    """Exact-Q discrete KKT co-state lambda* repair-turn budget allocator coupled with Issue #12.
+
+    Allocates `total_turns` across `item_ids` subject to `min_turns <= turns_i <= max_turns`
+    using only exact `int`/`Fraction` arithmetic (zero floats on decision paths):
+      - When `sensitivities_by_id` is omitted and `prior_gap_summary` + `family_by_id` are
+        supplied, item priority weights derive strictly from the prior public-split oracle-grader
+        gap (`1 + false_pass_rate` for ineligible families, `2` for unmeasured families, `1` for
+        eligible families) so no current-split ground-truth labels ever enter the allocator.
+      - Certifies the exact KKT water-filling co-state threshold `lambda*` (every allocated tier
+        >= lambda*, every unallocated tier <= lambda*) and exhaustively audits zero improving
+        pairwise swaps.
+    """
+    n_items = len(item_ids)
+    if n_items == 0:
+        raise ValueError("item_ids must be non-empty")
+    if len(set(item_ids)) != n_items:
+        raise ValueError("item_ids must be unique")
+    if type(total_turns) is not int or type(min_turns) is not int or type(max_turns) is not int:
+        raise ValueError("total_turns, min_turns, and max_turns must be exact int")
+    if min_turns < 0 or max_turns < min_turns:
+        raise ValueError("require 0 <= min_turns <= max_turns")
+    if total_turns < min_turns * n_items or total_turns > max_turns * n_items:
+        raise ValueError(
+            f"total_turns={total_turns} outside feasible [{min_turns * n_items}, {max_turns * n_items}]"
+        )
+
+    span = max_turns - min_turns
+    if span > len(tier_multipliers):
+        raise ValueError(
+            f"need at least {span} tier_multipliers for max_turns - min_turns = {span}"
+        )
+    tiers_clean: list[Fraction] = []
+    prev_m: Fraction | None = None
+    for idx, raw_m in enumerate(tier_multipliers[: max(span, 1)]):
+        m = _exact_nonneg_fraction(raw_m, f"tier_multipliers[{idx}]")
+        if prev_m is not None and m > prev_m:
+            raise ValueError("tier_multipliers must be non-increasing for KKT concavity")
+        prev_m = m
+        tiers_clean.append(m)
+
+    prior_elig: dict[str, dict[str, Any]] = {}
+    disabled_families: list[str] = []
+    if prior_gap_summary is not None:
+        prior_elig = evaluate_early_stop_eligibility(
+            prior_gap_summary,
+            max_false_pass_rate=max_early_stop_false_pass_rate,
+            min_oracle_passes=min_early_stop_oracle_passes,
+        )
+        disabled_families = sorted(
+            str(fk).strip().upper()
+            for fk, gate in prior_elig.items()
+            if not gate["allow_early_stop"]
+        )
+
+    weights: list[Fraction] = []
+    for iid in item_ids:
+        if sensitivities_by_id is not None:
+            if iid not in sensitivities_by_id:
+                raise ValueError(f"sensitivities_by_id missing item {iid!r}")
+            weights.append(_exact_nonneg_fraction(sensitivities_by_id[iid], f"sensitivity[{iid!r}]"))
+        elif prior_gap_summary is not None and family_by_id is not None:
+            fam = str(family_by_id.get(iid, "")).strip().upper()
+            gate = prior_elig.get(fam)
+            if gate is None or not gate["allow_early_stop"]:
+                fp_str = None if gate is None else gate.get("false_pass_rate_frac")
+                if fp_str is None:
+                    weights.append(Fraction(2, 1))
+                else:
+                    num_s, den_s = fp_str.split("/", 1)
+                    weights.append(Fraction(1, 1) + Fraction(int(num_s), int(den_s)))
+            else:
+                weights.append(Fraction(1, 1))
+        else:
+            weights.append(Fraction(1, 1))
+
+    quanta_by_item: list[list[Fraction]] = [
+        [w * m for m in tiers_clean[:span]] for w in weights
+    ]
+    extra_budget = total_turns - min_turns * n_items
+    all_slots: list[tuple[Fraction, int, int]] = []
+    for i, q_list in enumerate(quanta_by_item):
+        for t_idx, gain in enumerate(q_list):
+            all_slots.append((gain, i, t_idx))
+    all_slots.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
+
+    taken = all_slots[:extra_budget]
+    untaken = all_slots[extra_budget:]
+    extra_alloc = [0 for _ in range(n_items)]
+    extra_utility = Fraction(0, 1)
+    for gain, i, _ in taken:
+        extra_alloc[i] += 1
+        extra_utility += gain
+
+    turns_by_id = {item_ids[i]: min_turns + extra_alloc[i] for i in range(n_items)}
+    lambda_star = taken[-1][0] if taken else Fraction(0, 1)
+    max_untaken = untaken[0][0] if untaken else Fraction(0, 1)
+    kkt_threshold_holds = all(g >= lambda_star for g, _, _ in taken) and all(
+        g <= lambda_star for g, _, _ in untaken
+    )
+
+    improving_swaps = 0
+    for i in range(n_items):
+        if extra_alloc[i] <= 0:
+            continue
+        loss_i = quanta_by_item[i][extra_alloc[i] - 1]
+        for j in range(n_items):
+            if i == j or extra_alloc[j] >= span:
+                continue
+            gain_j = quanta_by_item[j][extra_alloc[j]]
+            if gain_j > loss_i:
+                improving_swaps += 1
+
+    out: dict[str, Any] = {
+        "schema": "mcproof-kkt-repair-budget/v1",
+        "total_turns": total_turns,
+        "min_turns": min_turns,
+        "max_turns": max_turns,
+        "turns_by_id": turns_by_id,
+        "early_stop_disabled_families": disabled_families,
+        "lambda_star_frac": _q_frac_str(lambda_star),
+        "max_untaken_frac": _q_frac_str(max_untaken),
+        "kkt_threshold_holds": kkt_threshold_holds,
+        "improving_swaps": improving_swaps,
+        "extra_utility_frac": _q_frac_str(extra_utility),
+    }
+    if extra_budget % n_items == 0 and extra_budget > 0:
+        unif_k = extra_budget // n_items
+        unif_util = sum(
+            (sum(q_list[:unif_k], Fraction(0, 1)) for q_list in quanta_by_item),
+            Fraction(0, 1),
+        )
+        out["uniform_extra_utility_frac"] = _q_frac_str(unif_util)
+        ratio = (
+            Fraction(
+                extra_utility.numerator * unif_util.denominator,
+                extra_utility.denominator * unif_util.numerator,
+            )
+            if unif_util > 0
+            else Fraction(1, 1)
+        )
+        out["gain_ratio_vs_uniform_frac"] = _q_frac_str(ratio)
+    return out
+
+
+def evaluate_kkt_harvest_deadband(
+    *,
+    eta: Fraction,
+    deploy_marginal: Fraction,
+    harvest_marginal: Fraction,
+) -> dict[str, Any]:
+    """Exact-Q bidirectional harvest-to-deploy transfer gate with efficiency `eta in (0, 1]`.
+
+    Blocks reallocation identically (`net_gain_frac == "0/1"`) inside the deadband
+    `eta * deploy_marginal <= harvest_marginal`.
+    """
+    eta_q = _exact_nonneg_fraction(eta, "eta")
+    if eta_q <= 0 or eta_q > 1:
+        raise ValueError("eta must lie strictly in (0, 1]")
+    dep_q = _exact_nonneg_fraction(deploy_marginal, "deploy_marginal")
+    harv_q = _exact_nonneg_fraction(harvest_marginal, "harvest_marginal")
+    raw_net = eta_q * dep_q - harv_q
+    allowed = raw_net > 0
+    net_q = raw_net if allowed else Fraction(0, 1)
+    return {
+        "eta_frac": _q_frac_str(eta_q),
+        "deploy_marginal_frac": _q_frac_str(dep_q),
+        "harvest_marginal_frac": _q_frac_str(harv_q),
+        "transfer_allowed": allowed,
+        "net_gain_frac": _q_frac_str(net_q),
+    }
