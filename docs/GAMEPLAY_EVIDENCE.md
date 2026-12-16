@@ -13,7 +13,7 @@ print(report["source_badges"])
 print(report["admitted_badges"])
 ```
 
-`canonical_json_bytes` emits sorted, compact, ASCII-escaped UTF-8 JSON. `sha256_json` hashes those bytes.
+`canonical_json_bytes` emits sorted, compact, ASCII-escaped UTF-8 JSON. `sha256_json` hashes those bytes. Object keys are sorted by Unicode code point, not by UTF-16 code unit as RFC 8785 specifies, so implementations hashing keys outside the Basic Multilingual Plane must match this module's ordering.
 
 The verifier recomputes the artifact self-digest, exact source UTF-8 digest, four payload commitments, and three payload commitments on every check. It rejects unknown or missing envelope keys, duplicate keys during loading, every floating-point value, integers outside signed 64 bits, non-string object keys, malformed or all-zero SHA-256 fields, and non-boolean negative-control results.
 

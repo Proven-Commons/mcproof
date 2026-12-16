@@ -168,8 +168,14 @@ def _exact_keys(value: Any, expected: frozenset[str], path: str, errors: list[st
     return not missing and not unknown
 
 
+def _has_visible_text(value: str) -> bool:
+    return any(
+        (not ch.isspace()) and ch not in "\u200b\u200c\u200d\ufeff" for ch in value
+    )
+
+
 def _nonempty_text(value: Any, path: str, errors: list[str]) -> bool:
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not _has_visible_text(value):
         _error(errors, path, "must be nonempty text")
         return False
     return True
@@ -196,6 +202,9 @@ def _commit(value: Any, path: str, errors: list[str]) -> bool:
     if not isinstance(value, str) or COMMIT_RE.fullmatch(value) is None:
         _error(errors, path, "must be a 40-character lowercase hexadecimal commit")
         return False
+    if value == "0" * 40:
+        _error(errors, path, "all-zero commit is forbidden")
+        return False
     return True
 
 
@@ -204,11 +213,15 @@ def _yaml_path(value: Any, path: str, errors: list[str]) -> bool:
         _error(errors, path, "must be a nonempty repository-relative YAML path")
         return False
     segments = value.split("/")
+    lower = value.lower()
     if (
-        value.startswith(("/", "\\"))
+        value.startswith(("/", "\\", "~"))
         or "\\" in value
         or "\x00" in value
+        or re.match(r"[A-Za-z]:", value)
+        or any(token in lower for token in ("%2e", "%2f", "%5c"))
         or any(segment in {"", ".", ".."} for segment in segments)
+        or segments[-1].lower() in {".yaml", ".yml"}
         or segments[-1].lower().endswith((".yaml", ".yml")) is False
     ):
         _error(errors, path, "must be a nonempty repository-relative YAML path without traversal")
@@ -363,8 +376,8 @@ def _validate_structure(value: Any, errors: list[str]) -> None:
     if _exact_keys(source, SOURCE_KEYS, "$.source", errors):
         _nonempty_text(source["media_type"], "$.source.media_type", errors)
         _digest(source["raw_sha256"], "$.source.raw_sha256", errors)
-        if not isinstance(source["raw"], str):
-            _error(errors, "$.source.raw", "must be a string containing exact source text")
+        if not isinstance(source["raw"], str) or not source["raw"]:
+            _error(errors, "$.source.raw", "must be a nonempty string containing exact source text")
 
 
 def _compare_digest(actual: str, expected: str, path: str, errors: list[str]) -> None:

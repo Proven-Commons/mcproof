@@ -515,6 +515,12 @@ class FailClosedGuardTests(ArtifactReportAssertions, unittest.TestCase):
             (("evidence", "checks", 0, "kind"), "other", "kind"),
             (("evidence", "checks", 0, "status"), "SKIP", "status"),
             (("mechanics", 0, "path"), "a\x00b.yaml", "path"),
+            (("mechanics", 0, "path"), "C:foo.yaml", "path"),
+            (("mechanics", 0, "path"), "~/foo.yaml", "path"),
+            (("mechanics", 0, "path"), "%2e%2e/foo.yaml", "path"),
+            (("mechanics", 0, "path"), ".yaml", "path"),
+            (("producer", "revision"), "0" * 40, "commit"),
+            (("claim", "statement"), "\u200b", "nonempty"),
         ]
         for path, bad, message in cases:
             with self.subTest(path=path, bad=bad):
@@ -531,6 +537,11 @@ class FailClosedGuardTests(ArtifactReportAssertions, unittest.TestCase):
         self.assertInvalid(artifact, "actions")
         artifact = valid_artifact()
         artifact["source"]["raw"] = 1
+        reseal(artifact)
+        self.assertInvalid(artifact, "raw")
+        artifact = valid_artifact()
+        artifact["source"]["raw"] = ""
+        artifact["source"]["raw_sha256"] = hashlib.sha256(b"").hexdigest()
         reseal(artifact)
         self.assertInvalid(artifact, "raw")
 
